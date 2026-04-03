@@ -1,0 +1,412 @@
+#!/bin/bash
+# boxd CLI wrapper for AI agents and humans
+# Provides reliable command execution and JSON output for boxd.sh VMs
+#
+# Usage: boxd <command> [options]
+# 
+# Repository: https://github.com/viche-ai/boxd-cli
+# boxd.sh: https://boxd.sh
+
+set -e
+
+BOXD_HOST="boxd.sh"
+SSH_OPTS="-o StrictHostKeyChecking=no -o ConnectTimeout=10"
+VERSION="0.1.0"
+
+# Colors for human output
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+NC='\033[0m' # No Color
+
+# Initialize SSH agent if needed
+init_ssh() {
+    if [ -z "$SSH_AUTH_SOCK" ]; then
+        eval $(ssh-agent -s) > /dev/null 2>&1
+        if [ -f ~/.ssh/id_ed25519 ]; then
+            ssh-add ~/.ssh/id_ed25519 > /dev/null 2>&1
+        elif [ -f ~/.ssh/id_rsa ]; then
+            ssh-add ~/.ssh/id_rsa > /dev/null 2>&1
+        fi
+    fi
+}
+
+# Execute command on boxd VM using heredoc (reliable method)
+# This bypasses the shell parsing issues in boxd's SSH handler
+boxd_exec() {
+    local vm="$1"
+    shift
+    local cmd="$*"
+    
+    init_ssh
+    ssh $SSH_OPTS "${vm}.boxd.sh" bash << SCRIPT
+$cmd
+SCRIPT
+}
+
+# Execute command and return JSON result
+boxd_exec_json() {
+    local vm="$1"
+    shift
+    local cmd="$*"
+    
+    local output
+    local exit_code=0
+    
+    output=$(boxd_exec "$vm" "$cmd" 2>&1) || exit_code=$?
+    
+    # Escape output for JSON
+    local escaped_output
+    escaped_output=$(echo "$output" | jq -Rs . 2>/dev/null || echo "\"$output\"")
+    
+    echo "{\"success\": $([ $exit_code -eq 0 ] && echo true || echo false), \"exit_code\": $exit_code, \"output\": $escaped_output}"
+}
+
+# Create new VM
+boxd_create() {
+    local name="$1"
+    local json_output="$2"
+    
+    if [ -z "$name" ]; then
+        echo "Error: VM name required" >&2
+        echo "Usage: boxd create <name> [--json]" >&2
+        exit 1
+    fi
+    
+    init_ssh
+    local output
+    output=$(ssh $SSH_OPTS "$BOXD_HOST" new --name="$name" 2>&1)
+    
+    if [ "$json_output" = "--json" ] || [ "$json_output" = "true" ]; then
+        local url="${name}.boxd.sh"
+        echo "{\"name\": \"$name\", \"url\": \"https://$url\", \"ssh\": \"ssh $url\", \"status\": \"created\"}"
+    else
+        echo -e "${GREEN}✓${NC} Created VM: ${BLUE}$name${NC}"
+        echo "  URL: https://${name}.boxd.sh"
+        echo "  SSH: ssh ${name}.boxd.sh"
+    fi
+}
+
+# List VMs
+boxd_list() {
+    local json_output="$1"
+    
+    init_ssh
+    if [ "$json_output" = "--json" ] || [ "$json_output" = "true" ]; then
+        ssh $SSH_OPTS "$BOXD_HOST" list --json
+    else
+        ssh $SSH_OPTS "$BOXD_HOST" list
+    fi
+}
+
+# Destroy VM
+boxd_destroy() {
+    local name="$1"
+    
+    if [ -z "$name" ]; then
+        echo "Error: VM name required" >&2
+        echo "Usage: boxd destroy <name>" >&2
+        exit 1
+    fi
+    
+    init_ssh
+    ssh $SSH_OPTS "$BOXD_HOST" destroy "$name"
+    echo -e "${GREEN}✓${NC} Destroyed VM: ${BLUE}$name${NC}"
+}
+
+# Fork VM (instant copy)
+boxd_fork() {
+    local source="$1"
+    local target="$2"
+    local json_output="$3"
+    
+    if [ -z "$source" ] || [ -z "$target" ]; then
+        echo "Error: Source and target names required" >&2
+        echo "Usage: boxd fork <source> <target> [--json]" >&2
+        exit 1
+    fi
+    
+    init_ssh
+    local output
+    output=$(ssh $SSH_OPTS "$BOXD_HOST" fork "$source" --name="$target" 2>&1)
+    
+    if [ "$json_output" = "--json" ] || [ "$json_output" = "true" ]; then
+        echo "{\"source\": \"$source\", \"name\": \"$target\", \"url\": \"https://${target}.boxd.sh\", \"status\": \"forked\"}"
+    else
+        echo -e "${GREEN}✓${NC} Forked ${BLUE}$source${NC} → ${BLUE}$target${NC}"
+        echo "  URL: https://${target}.boxd.sh"
+    fi
+}
+
+# Copy files to VM (using tar through SSH)
+boxd_cp() {
+    local source="$1"
+    local dest="$2"  # format: vm:/path
+    
+    if [ -z "$source" ] || [ -z "$dest" ]; then
+        echo "Error: Source and destination required" >&2
+        echo "Usage: boxd cp <local-path> <vm:/remote-path>" >&2
+        exit 1
+    fi
+    
+    local vm="${dest%%:*}"
+    local remote_path="${dest#*:}"
+    
+    if [ "$vm" = "$dest" ]; then
+        echo "Error: Destination must be in format vm:/path" >&2
+        exit 1
+    fi
+    
+    init_ssh
+    
+    # Create remote directory
+    boxd_exec "$vm" "mkdir -p $remote_path" > /dev/null 2>&1
+    
+    # Copy via tar
+    tar -C "$source" -czf - . | ssh $SSH_OPTS "${vm}.boxd.sh" bash -c "tar xzf - -C $remote_path"
+    
+    echo -e "${GREEN}✓${NC} Copied ${BLUE}$source${NC} → ${BLUE}$vm:$remote_path${NC}"
+}
+
+# Set environment variable (persists in ~/.boxd-env)
+boxd_env_set() {
+    local vm="$1"
+    local key="$2"
+    local value="$3"
+    
+    if [ -z "$vm" ] || [ -z "$key" ]; then
+        echo "Error: VM name and key required" >&2
+        echo "Usage: boxd env set <vm> <KEY> <value>" >&2
+        exit 1
+    fi
+    
+    boxd_exec "$vm" "echo 'export $key=\"$value\"' >> ~/.boxd-env" > /dev/null 2>&1
+    echo -e "${GREEN}✓${NC} Set ${BLUE}$key${NC} on ${BLUE}$vm${NC}"
+}
+
+# List environment variables
+boxd_env_list() {
+    local vm="$1"
+    
+    if [ -z "$vm" ]; then
+        echo "Error: VM name required" >&2
+        echo "Usage: boxd env list <vm>" >&2
+        exit 1
+    fi
+    
+    boxd_exec "$vm" "cat ~/.boxd-env 2>/dev/null || echo '# No environment variables set'"
+}
+
+# Execute with environment variables loaded
+boxd_env_exec() {
+    local vm="$1"
+    shift
+    local cmd="$*"
+    
+    if [ -z "$vm" ] || [ -z "$cmd" ]; then
+        echo "Error: VM name and command required" >&2
+        echo "Usage: boxd env exec <vm> <command>" >&2
+        exit 1
+    fi
+    
+    boxd_exec "$vm" "[ -f ~/.boxd-env ] && source ~/.boxd-env; $cmd"
+}
+
+# Set proxy port
+boxd_proxy() {
+    local vm="$1"
+    local port="$2"
+    
+    if [ -z "$vm" ] || [ -z "$port" ]; then
+        echo "Error: VM name and port required" >&2
+        echo "Usage: boxd proxy <vm> <port>" >&2
+        exit 1
+    fi
+    
+    init_ssh
+    ssh -t $SSH_OPTS "${vm}.boxd.sh" "boxd proxy set-port --port=$port" > /dev/null 2>&1
+    echo -e "${GREEN}✓${NC} Proxy set: ${BLUE}https://${vm}.boxd.sh${NC} → port ${BLUE}$port${NC}"
+}
+
+# Check VM status
+boxd_status() {
+    local vm="$1"
+    
+    if [ -z "$vm" ]; then
+        echo "Error: VM name required" >&2
+        echo "Usage: boxd status <vm>" >&2
+        exit 1
+    fi
+    
+    init_ssh
+    ssh -t $SSH_OPTS "${vm}.boxd.sh" "boxd info --json" 2>/dev/null || {
+        echo "{\"vm\": \"$vm\", \"status\": \"unreachable\"}"
+        return 1
+    }
+}
+
+# Run command with Elixir environment (mise)
+boxd_elixir_exec() {
+    local vm="$1"
+    shift
+    local cmd="$*"
+    
+    if [ -z "$vm" ] || [ -z "$cmd" ]; then
+        echo "Error: VM name and command required" >&2
+        echo "Usage: boxd elixir-exec <vm> <command>" >&2
+        exit 1
+    fi
+    
+    boxd_exec "$vm" '
+export PATH="$HOME/.local/share/mise/installs/elixir/1.17.3-otp-27/bin:$HOME/.local/share/mise/installs/erlang/27.3.4.9/bin:$PATH"
+export ELIXIR_ERL_OPTIONS="+fnu"
+[ -f ~/.boxd-env ] && source ~/.boxd-env
+'"$cmd"
+}
+
+# Show version
+boxd_version() {
+    echo "boxd-cli version $VERSION"
+    echo "https://github.com/viche-ai/boxd-cli"
+}
+
+# Help
+boxd_help() {
+    cat << 'EOF'
+boxd - CLI wrapper for boxd.sh cloud VMs
+
+USAGE:
+    boxd <command> [options]
+
+COMMANDS:
+    create <name> [--json]         Create a new VM (~1 second)
+    list [--json]                  List all VMs
+    destroy <name>                 Destroy a VM
+    fork <source> <target> [--json] Fork a VM (~1 second)
+    status <vm>                    Get VM status (JSON)
+    
+    exec <vm> <command>            Execute command on VM
+    exec-json <vm> <command>       Execute and return JSON result
+    
+    cp <local> <vm:/path>          Copy files to VM
+    
+    env set <vm> <KEY> <value>     Set persistent environment variable
+    env list <vm>                  List environment variables
+    env exec <vm> <command>        Execute with env vars loaded
+    
+    proxy <vm> <port>              Set proxy port for HTTPS
+    
+    elixir-exec <vm> <command>     Execute with Elixir/Erlang in PATH
+    
+    version                        Show version
+    help                           Show this help
+
+EXAMPLES:
+    # Create a new VM
+    boxd create myapp --json
+    
+    # Execute commands reliably
+    boxd exec myapp "cd ~/app && npm install && npm start"
+    
+    # Copy project files
+    boxd cp ./my-project myapp:/home/boxd/app
+    
+    # Set environment variables
+    boxd env set myapp DATABASE_URL "postgres://localhost/mydb"
+    boxd env set myapp NODE_ENV "production"
+    
+    # Run with environment
+    boxd env exec myapp "cd ~/app && npm start"
+    
+    # Fork a VM (instant copy with all state)
+    boxd fork myapp myapp-staging --json
+    
+    # Set up HTTPS proxy
+    boxd proxy myapp 3000
+    # App now available at https://myapp.boxd.sh
+
+WHY THIS EXISTS:
+    boxd.sh's SSH shell has a quirk: compound commands like "cmd1 && cmd2"
+    are parsed incorrectly. This CLI uses heredoc to ensure reliable execution.
+
+MORE INFO:
+    boxd.sh: https://boxd.sh
+    GitHub:  https://github.com/viche-ai/boxd-cli
+EOF
+}
+
+# Main command router
+case "${1:-help}" in
+    create)
+        boxd_create "$2" "$3"
+        ;;
+    list)
+        boxd_list "$2"
+        ;;
+    destroy)
+        boxd_destroy "$2"
+        ;;
+    fork)
+        boxd_fork "$2" "$3" "$4"
+        ;;
+    status)
+        boxd_status "$2"
+        ;;
+    exec)
+        shift
+        vm="$1"
+        shift
+        boxd_exec "$vm" "$*"
+        ;;
+    exec-json)
+        shift
+        vm="$1"
+        shift
+        boxd_exec_json "$vm" "$*"
+        ;;
+    cp)
+        boxd_cp "$2" "$3"
+        ;;
+    env)
+        case "$2" in
+            set)
+                boxd_env_set "$3" "$4" "$5"
+                ;;
+            list)
+                boxd_env_list "$3"
+                ;;
+            exec)
+                shift 2
+                vm="$1"
+                shift
+                boxd_env_exec "$vm" "$*"
+                ;;
+            *)
+                echo "Unknown env command: $2" >&2
+                echo "Usage: boxd env <set|list|exec> ..." >&2
+                exit 1
+                ;;
+        esac
+        ;;
+    proxy)
+        boxd_proxy "$2" "$3"
+        ;;
+    elixir-exec)
+        shift
+        vm="$1"
+        shift
+        boxd_elixir_exec "$vm" "$*"
+        ;;
+    version|--version|-v)
+        boxd_version
+        ;;
+    help|--help|-h)
+        boxd_help
+        ;;
+    *)
+        echo "Unknown command: $1" >&2
+        echo "Run 'boxd help' for usage" >&2
+        exit 1
+        ;;
+esac
